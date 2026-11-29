@@ -823,28 +823,45 @@ let SAMPLE = null;
 /* Qwen (通义千问 / 阿里云百炼) fallback: used when the page runs outside Claude, e.g. in China */
 const QW_KEY = "fitlog-qwen";
 function qwCfg(){
-  const d = {region:"cn", model:"qwen-max", vmodel:"qwen-vl-max", key:""};
+  const d = {region:"cn", model:"qwen-plus", smodel:"qwen-max", vmodel:"qwen-vl-max", key:""};
   try { return Object.assign(d, JSON.parse(localStorage.getItem(QW_KEY) || "{}")); } catch { return d; }
 }
 function qwSave(c){ try { localStorage.setItem(QW_KEY, JSON.stringify(c)); } catch {} }
 const qwErr = (code, message) => Object.assign(new Error(message || code), {code});
 const blobToDataUrl = b => new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = rej; r.readAsDataURL(b); });
-async function qwCall(prompt, {signal, images, json} = {}){
+// models whose free quota ran out (with "stop when free quota is used up" on, DashScope answers 403 AllocationQuota.FreeTierOnly)
+const QW_OUT = "fitlog-qwen-out";
+function qwOut(){ try { return JSON.parse(localStorage.getItem(QW_OUT) || "{}"); } catch { return {}; } }
+function qwMarkOut(m){ const o = qwOut(); o[m] = todayStr(); try { localStorage.setItem(QW_OUT, JSON.stringify(o)); } catch {} }
+function qwChain(c, vision, strong){
+  const list = vision ? [c.vmodel, "qwen-vl-plus"] : strong ? [c.smodel, c.model, "qwen-turbo"] : [c.model, c.smodel, "qwen-turbo"];
+  const out = qwOut();
+  return [...new Set(list.filter(Boolean))].filter(m => !out[m]);
+}
+async function qwCall(prompt, {signal, images, json, strong} = {}){
   const c = qwCfg(); if (!c.key) throw qwErr("qwen_nokey");
   const host = c.region === "intl" ? "https://dashscope-intl.aliyuncs.com" : "https://dashscope.aliyuncs.com";
   const imgs = images ? (Array.isArray(images) ? images : [images]) : [];
   const content = imgs.length ? [...await Promise.all(imgs.map(async b => ({type:"image_url", image_url:{url: await blobToDataUrl(b)}}))), {type:"text", text:prompt}] : prompt;
-  const body = {model: imgs.length ? c.vmodel : c.model, messages:[{role:"user", content}], temperature: json ? 0.2 : 0.6};
-  if (json && !imgs.length) body.response_format = {type:"json_object"};
-  let r;
-  try { r = await fetch(host + "/compatible-mode/v1/chat/completions", {method:"POST", signal, headers:{"Content-Type":"application/json", Authorization:"Bearer " + c.key}, body:JSON.stringify(body)}); }
-  catch (e) { throw qwErr(e?.name === "AbortError" ? "cancelled" : "network", e?.message); }
-  if (!r.ok){
+  const chain = qwChain(c, imgs.length > 0, strong);
+  if (!chain.length) throw qwErr("qwen_quota");
+  for (const model of chain){
+    const body = {model, messages:[{role:"user", content}], temperature: json ? 0.2 : 0.6};
+    if (json && !imgs.length) body.response_format = {type:"json_object"};
+    let r;
+    try { r = await fetch(host + "/compatible-mode/v1/chat/completions", {method:"POST", signal, headers:{"Content-Type":"application/json", Authorization:"Bearer " + c.key}, body:JSON.stringify(body)}); }
+    catch (e) { throw qwErr(e?.name === "AbortError" ? "cancelled" : "network", e?.message); }
+    if (r.ok){ const d = await r.json(); return String(d?.choices?.[0]?.message?.content || ""); }
     const t = await r.text().catch(() => "");
+    if (r.status === 403 && /FreeTierOnly|AllocationQuota|free.?tier|quota/i.test(t)){
+      qwMarkOut(model);
+      const next = qwChain(c, imgs.length > 0, strong)[0];
+      if (next) toast(`${model} 的免费额度用完了，自动改用 ${next}`);
+      continue;
+    }
     throw qwErr(r.status === 401 ? "qwen_auth" : r.status === 429 ? "rate_limited" : "qwen_http", `${r.status} ${t.slice(0, 160)}`);
   }
-  const d = await r.json();
-  return String(d?.choices?.[0]?.message?.content || "");
+  throw qwErr("qwen_quota");
 }
 function parseJsonLoose(t){
   const s = String(t).replace(/^\s*```(?:json)?\s*/i, "").replace(/\s*```\s*$/, "").trim();
@@ -869,7 +886,12 @@ function useQwen(){
 
 async function setupAI(){
   try { SAMPLE = await window.claude?.use?.("sample"); } catch { SAMPLE = null; }
-  if (!SAMPLE){ S.aiQwen = true; useQwen(); return; }
+  if (!SAMPLE){
+    S.aiQwen = true; useQwen();
+    // ask the browser not to evict this device-only data
+    try { navigator.storage?.persist?.().then(ok => { S.persisted = !!ok; requestRender(); }, () => {}); } catch {}
+    return;
+  }
   S.ai = true;
   try { const lim = await SAMPLE.limits(); S.aiImages = !!lim?.images; } catch { S.aiImages = false; }
   requestRender();
@@ -887,6 +909,7 @@ function aiErr(e){
   if (c === "qwen_nokey") return "还没有填千问 API Key，到「目标」页的「千问 AI」里填写。";
   if (c === "qwen_auth") return "千问 API Key 不对或已失效，到「目标」页的「千问 AI」里重新填写。";
   if (c === "qwen_http") return "千问返回了错误：" + String(e?.message || "").slice(0, 120);
+  if (c === "qwen_quota") return "千问可用模型的免费额度都用完了。可以在百炼控制台关掉「用完即停」改为按量付费（每月约几块钱），然后到「目标 → 千问 AI」点「重置额度标记」。现在仍可以手动记录。";
   if (c === "network") return "网络连接失败，检查网络后点「重试」。";
   return "连接中断了，点「重试」。";
 }
@@ -1425,6 +1448,7 @@ function renderSettings(){
     </div>
     <div class="row"><button class="btn" data-act="export">复制全部数据</button><button class="btn" data-act="import-open">导入数据</button><span class="hint">${Object.keys(S.days).length} 天饮食 · ${Object.keys(S.weeks).length} 周训练</span></div>
     <p class="hint" style="margin-top:6px">换设备或出国用另一个版本时：在旧的那边点「复制全部数据」，到新的那边点「导入数据」粘贴。导入是合并，不会删掉已有的记录。</p>
+    ${S.aiQwen ? `<div class="row" style="margin-top:10px"><button class="btn" data-act="backup-dl">下载备份文件</button><span class="hint">${S.persisted ? "浏览器已同意长期保存" : "数据只在这台手机里，建议每隔几天备份一次"}</span></div>` : ""}
   </div>
   ${S.aiQwen ? (() => { const q = qwCfg(); return `<div class="card">
     <div class="card-h"><h3>千问 AI</h3><span class="hint">${q.key ? "已填写 Key" : "未设置"}</span></div>
@@ -1434,9 +1458,11 @@ function renderSettings(){
       <label class="field" for="qw-region">账号地区<select class="inp" id="qw-region" data-f="qw" data-k="region"><option value="cn" ${q.region === "cn" ? "selected" : ""}>中国大陆（阿里云百炼）</option><option value="intl" ${q.region === "intl" ? "selected" : ""}>国际版（Model Studio）</option></select></label>
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
         <label class="field" for="qw-model">文字模型<input class="inp" id="qw-model" data-f="qw" data-k="model" value="${esc(q.model)}" spellcheck="false"></label>
+        <label class="field" for="qw-smodel">出错重试用<input class="inp" id="qw-smodel" data-f="qw" data-k="smodel" value="${esc(q.smodel)}" spellcheck="false"></label>
         <label class="field" for="qw-vmodel">看图模型<input class="inp" id="qw-vmodel" data-f="qw" data-k="vmodel" value="${esc(q.vmodel)}" spellcheck="false"></label>
       </div>
-      <div class="row"><button class="btn primary" data-act="qw-test">测试连接</button></div>
+      ${(() => { const o = Object.keys(qwOut()); return o.length ? `<p class="hint">免费额度已用完：${o.map(esc).join("、")}（会自动跳过）</p>` : ""; })()}
+      <div class="row"><button class="btn primary" data-act="qw-test">测试连接</button><button class="btn" data-act="qw-reset">重置额度标记</button></div>
     </div>
   </div>`; })() : ""}`;
 }
@@ -1777,7 +1803,8 @@ async function sendChat(){
   if (S.aiQwen && (err?.code === "invalid_json" || (!err && checkCoachOut(out).length))){
     const probs = err ? ["输出不是合法的 JSON"] : checkCoachOut(out);
     err = null;
-    try { out = await SAMPLE.json(prompt + `\n\n## 你上一次的输出有问题，请修正后重新输出完整的 JSON\n- ${probs.join("\n- ")}`, opts); } catch (e) { err = e; }
+    // the retry goes to the stronger model (qwen-max by default)
+    try { out = await SAMPLE.json(prompt + `\n\n## 你上一次的输出有问题，请修正后重新输出完整的 JSON\n- ${probs.join("\n- ")}`, {...opts, strong:true}); } catch (e) { err = e; }
   }
   S.chatBusy = false; S.chatCtl = null;
   const c2 = clone(S.chats[id] || {msgs:[]});
@@ -2160,6 +2187,16 @@ const ACTS = {
     toast("正在连接千问…");
     try { const t = await qwCall("只回复两个字：收到"); toast("千问连接成功：" + t.slice(0, 20)); }
     catch (e) { toast(aiErr(e) || "已取消"); }
+  },
+  "qw-reset": () => { try { localStorage.removeItem(QW_OUT); } catch {} render(); toast("已重置，下次会重新尝试所有模型"); },
+  "backup-dl": () => {
+    const json = JSON.stringify({exported:new Date().toISOString(), settings:S.settings, foods:S.foods, templates:S.templates, days:S.days, weeks:S.weeks, chats:S.chats}, null, 1);
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([json], {type:"application/json"}));
+    a.download = `fitlog-backup-${todayStr()}.json`;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+    toast("备份文件已下载，恢复时在「导入数据」里选这个文件");
   },
   "import-open": () => openSheet("导入数据", {type:"dimport"}),
   "import-run": () => {
