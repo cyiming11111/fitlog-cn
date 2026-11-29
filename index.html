@@ -823,7 +823,8 @@ let SAMPLE = null;
 /* Qwen (通义千问 / 阿里云百炼) fallback: used when the page runs outside Claude, e.g. in China */
 const QW_KEY = "fitlog-qwen";
 function qwCfg(){
-  const d = {region:"cn", model:"qwen-plus", smodel:"qwen-max", vmodel:"qwen-vl-max", key:""};
+  const d = {region:"cn", model:"qwen-plus", smodel:"qwen-max", vmodel:"qwen-vl-max", key:"",
+    ms:"", msmodel:"Qwen/Qwen3-235B-A22B-Instruct-2507", msvmodel:"Qwen/Qwen2.5-VL-72B-Instruct"};
   try { return Object.assign(d, JSON.parse(localStorage.getItem(QW_KEY) || "{}")); } catch { return d; }
 }
 function qwSave(c){ try { localStorage.setItem(QW_KEY, JSON.stringify(c)); } catch {} }
@@ -838,24 +839,44 @@ function qwChain(c, vision, strong){
   const out = qwOut();
   return [...new Set(list.filter(Boolean))].filter(m => !out[m]);
 }
-async function qwCall(prompt, {signal, images, json, strong} = {}){
-  const c = qwCfg(); if (!c.key) throw qwErr("qwen_nokey");
-  const host = c.region === "intl" ? "https://dashscope-intl.aliyuncs.com" : "https://dashscope.aliyuncs.com";
-  const imgs = images ? (Array.isArray(images) ? images : [images]) : [];
+// Order: 百炼 (DashScope) free quota first; when it is used up or there is no 百炼 key, 魔搭 (ModelScope, free daily calls).
+async function qwCall(prompt, opts = {}){
+  const c = qwCfg();
+  if (!c.key && !c.ms) throw qwErr("qwen_nokey");
+  const imgs = opts.images ? (Array.isArray(opts.images) ? opts.images : [opts.images]) : [];
   const content = imgs.length ? [...await Promise.all(imgs.map(async b => ({type:"image_url", image_url:{url: await blobToDataUrl(b)}}))), {type:"text", text:prompt}] : prompt;
-  const chain = qwChain(c, imgs.length > 0, strong);
+  if (c.key){
+    try { return await dsCall(c, content, imgs.length > 0, opts); }
+    catch (e) { if (e?.code !== "qwen_quota" || !c.ms) throw e; }
+    if (!S.msNotice){ S.msNotice = true; toast("百炼免费额度已用完，改用魔搭（免费）"); }
+  }
+  return msCall(c, content, imgs.length > 0, opts);
+}
+async function msCall(c, content, vision, {signal, json} = {}){
+  const model = vision ? c.msvmodel : c.msmodel;
+  const body = {model, messages:[{role:"user", content}], temperature: json ? 0.2 : 0.6};
+  let r;
+  try { r = await fetch("https://api-inference.modelscope.cn/v1/chat/completions", {method:"POST", signal, headers:{"Content-Type":"application/json", Authorization:"Bearer " + c.ms}, body:JSON.stringify(body)}); }
+  catch (e) { throw qwErr(e?.name === "AbortError" ? "cancelled" : "network", e?.message); }
+  if (r.ok){ const d = await r.json(); return String(d?.choices?.[0]?.message?.content || ""); }
+  const t = await r.text().catch(() => "");
+  throw qwErr(r.status === 401 || r.status === 403 && /auth|token/i.test(t) ? "ms_auth" : r.status === 429 ? "ms_limit" : /model/i.test(t) && (r.status === 400 || r.status === 404) ? "ms_model" : "ms_http", `${r.status} ${t.slice(0, 160)}`);
+}
+async function dsCall(c, content, vision, {signal, json, strong} = {}){
+  const host = c.region === "intl" ? "https://dashscope-intl.aliyuncs.com" : "https://dashscope.aliyuncs.com";
+  const chain = qwChain(c, vision, strong);
   if (!chain.length) throw qwErr("qwen_quota");
   for (const model of chain){
     const body = {model, messages:[{role:"user", content}], temperature: json ? 0.2 : 0.6};
-    if (json && !imgs.length) body.response_format = {type:"json_object"};
+    if (json && !vision) body.response_format = {type:"json_object"};
     let r;
-    try { r = await fetch(host + "/compatible-mode/v1/chat/completions", {method:"POST", signal, headers:{"Content-Type":"application/json", Authorization:"Bearer " + c.key}, body:JSON.stringify(body)}); }
+    try { r = await fetch(host +"/compatible-mode/v1/chat/completions", {method:"POST", signal, headers:{"Content-Type":"application/json", Authorization:"Bearer " + c.key}, body:JSON.stringify(body)}); }
     catch (e) { throw qwErr(e?.name === "AbortError" ? "cancelled" : "network", e?.message); }
     if (r.ok){ const d = await r.json(); return String(d?.choices?.[0]?.message?.content || ""); }
     const t = await r.text().catch(() => "");
     if (r.status === 403 && /FreeTierOnly|AllocationQuota|free.?tier|quota/i.test(t)){
       qwMarkOut(model);
-      const next = qwChain(c, imgs.length > 0, strong)[0];
+      const next = qwChain(c, vision, strong)[0];
       if (next) toast(`${model} 的免费额度用完了，自动改用 ${next}`);
       continue;
     }
@@ -879,7 +900,8 @@ function makeQwenSample(){
 }
 function useQwen(){
   if (!S.aiQwen) return;
-  if (qwCfg().key){ SAMPLE = makeQwenSample(); S.ai = true; S.aiImages = true; }
+  const c = qwCfg();
+  if (c.key || c.ms){ SAMPLE = makeQwenSample(); S.ai = true; S.aiImages = true; }
   else { SAMPLE = null; S.ai = null; S.aiImages = false; }
   requestRender();
 }
@@ -906,10 +928,14 @@ function aiErr(e){
   if (c === "refused") return "这条内容无法识别，换个描述试试。";
   if (c === "session_expired") return "登录已过期，请重新登录 Claude。";
   if (c === "cancelled") return "";
-  if (c === "qwen_nokey") return "还没有填千问 API Key，到「目标」页的「千问 AI」里填写。";
+  if (c === "qwen_nokey") return "还没有填千问 API Key 或魔搭 Token，到「目标」页的「千问 AI」里填写。";
   if (c === "qwen_auth") return "千问 API Key 不对或已失效，到「目标」页的「千问 AI」里重新填写。";
   if (c === "qwen_http") return "千问返回了错误：" + String(e?.message || "").slice(0, 120);
-  if (c === "qwen_quota") return "千问可用模型的免费额度都用完了。可以在百炼控制台关掉「用完即停」改为按量付费（每月约几块钱），然后到「目标 → 千问 AI」点「重置额度标记」。现在仍可以手动记录。";
+  if (c === "qwen_quota") return "百炼的免费额度都用完了。可以到「目标 → 千问 AI」填一个魔搭 Token 继续免费用；或在百炼控制台关掉「用完即停」改为按量付费（每月约几块钱），再点「重置额度标记」。现在仍可以手动记录。";
+  if (c === "ms_auth") return "魔搭 Token 不对或已失效，到「目标 → 千问 AI」里重新填写。";
+  if (c === "ms_limit") return "魔搭今天的免费次数用完或请求太频繁，过一会儿再试，或明天再用。";
+  if (c === "ms_model") return "魔搭找不到这个模型（可能已下线），到「目标 → 千问 AI」换一个魔搭模型名。" + String(e?.message || "").slice(0, 80);
+  if (c === "ms_http") return "魔搭返回了错误：" + String(e?.message || "").slice(0, 120);
   if (c === "network") return "网络连接失败，检查网络后点「重试」。";
   return "连接中断了，点「重试」。";
 }
@@ -1451,7 +1477,7 @@ function renderSettings(){
     ${S.aiQwen ? `<div class="row" style="margin-top:10px"><button class="btn" data-act="backup-dl">下载备份文件</button><span class="hint">${S.persisted ? "浏览器已同意长期保存" : "数据只在这台手机里，建议每隔几天备份一次"}</span></div>` : ""}
   </div>
   ${S.aiQwen ? (() => { const q = qwCfg(); return `<div class="card">
-    <div class="card-h"><h3>千问 AI</h3><span class="hint">${q.key ? "已填写 Key" : "未设置"}</span></div>
+    <div class="card-h"><h3>千问 AI</h3><span class="hint">${[q.key && "百炼", q.ms && "魔搭"].filter(Boolean).join(" + ") || "未设置"}</span></div>
     <p class="hint">这里没有在 Claude 里打开，AI 教练改用通义千问（阿里云百炼）。Key 只保存在这台设备的浏览器里，不会上传到别处。</p>
     <div class="col" style="display:flex;flex-direction:column;gap:10px;margin-top:10px">
       <label class="field" for="qw-key">API Key<input class="inp" type="password" id="qw-key" data-f="qw" data-k="key" value="${esc(q.key)}" placeholder="sk-…" autocomplete="off" spellcheck="false"></label>
@@ -1463,6 +1489,15 @@ function renderSettings(){
       </div>
       ${(() => { const o = Object.keys(qwOut()); return o.length ? `<p class="hint">免费额度已用完：${o.map(esc).join("、")}（会自动跳过）</p>` : ""; })()}
       <div class="row"><button class="btn primary" data-act="qw-test">测试连接</button><button class="btn" data-act="qw-reset">重置额度标记</button></div>
+      <div style="border-top:1px solid var(--line, rgba(0,0,0,.08));margin-top:4px;padding-top:12px;display:flex;flex-direction:column;gap:10px">
+        <p class="hint" style="margin:0"><b>魔搭（免费兜底，可选）</b>　百炼免费额度用完、或没填百炼 Key 时自动改用魔搭。每天有免费调用次数，在 modelscope.cn 用阿里云账号登录后，在「访问令牌」里获取 Token。</p>
+        <label class="field" for="qw-ms">魔搭 Token<input class="inp" type="password" id="qw-ms" data-f="qw" data-k="ms" value="${esc(q.ms)}" placeholder="ms-…" autocomplete="off" spellcheck="false"></label>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+          <label class="field" for="qw-msmodel">魔搭文字模型<input class="inp" id="qw-msmodel" data-f="qw" data-k="msmodel" value="${esc(q.msmodel)}" spellcheck="false"></label>
+          <label class="field" for="qw-msvmodel">魔搭看图模型<input class="inp" id="qw-msvmodel" data-f="qw" data-k="msvmodel" value="${esc(q.msvmodel)}" spellcheck="false"></label>
+        </div>
+        <div class="row"><button class="btn" data-act="ms-test">测试魔搭</button></div>
+      </div>
     </div>
   </div>`; })() : ""}`;
 }
@@ -2188,6 +2223,12 @@ const ACTS = {
     try { const t = await qwCall("只回复两个字：收到"); toast("千问连接成功：" + t.slice(0, 20)); }
     catch (e) { toast(aiErr(e) || "已取消"); }
   },
+  "ms-test": async () => {
+    const c = qwCfg(); if (!c.ms){ toast("还没有填魔搭 Token"); return; }
+    toast("正在连接魔搭…");
+    try { const t = await msCall(c, "只回复两个字：收到", false); toast("魔搭连接成功：" + t.slice(0, 20)); }
+    catch (e) { toast(aiErr(e) || "已取消"); }
+  },
   "qw-reset": () => { try { localStorage.removeItem(QW_OUT); } catch {} render(); toast("已重置，下次会重新尝试所有模型"); },
   "backup-dl": () => {
     const json = JSON.stringify({exported:new Date().toISOString(), settings:S.settings, foods:S.foods, templates:S.templates, days:S.days, weeks:S.weeks, chats:S.chats}, null, 1);
@@ -2266,7 +2307,7 @@ const CHG = {
   prof: el => { const k = el.dataset.k; S.settings.profile[k] = ["sex","goal"].includes(k) ? el.value : num(el.value); saveSettings(); render(); },
   "trend-ex": el => { S.trendEx = el.value; render(); },
   "coach-notes": el => { S.settings.coachNotes = el.value.slice(0, 4000); saveSettings(); toast("背景资料已保存"); },
-  qw: el => { const c = qwCfg(); c[el.dataset.k] = el.value.trim(); qwSave(c); useQwen(); if (el.dataset.k === "key") toast(c.key ? "Key 已保存" : "Key 已清除"); },
+  qw: el => { const c = qwCfg(); c[el.dataset.k] = el.value.trim(); qwSave(c); useQwen(); if (el.dataset.k === "key") toast(c.key ? "Key 已保存" : "Key 已清除"); if (el.dataset.k === "ms") toast(c.ms ? "魔搭 Token 已保存" : "魔搭 Token 已清除"); },
   "imp-file": el => { const f = el.files?.[0]; if (!f) return; f.text().then(t => { const ta = $("#imp-txt"); if (ta) ta.value = t; }); },
 };
 

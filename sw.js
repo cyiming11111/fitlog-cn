@@ -1,5 +1,5 @@
 // Offline cache for the standalone 体能日志 page: network first (with a short timeout), cached copy when offline.
-const CACHE = "fitlog-cn-v2";
+const CACHE = "fitlog-cn-v3";
 const PAGES = ["./", "./index.html"];
 
 self.addEventListener("install", e => {
